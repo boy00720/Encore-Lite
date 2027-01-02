@@ -1,28 +1,58 @@
 // SwiftUI wraps each UIViewRepresentable in a PlatformViewHost. If the represented view turns a touch down (its own
-// hitTest: returns nil), iOS 16's wrapper takes the touch itself and whatever is below never sees it; newer versions let
-// it through. Claude lays such a view over its send button, for the menu on a long press, so the button did nothing.
+// hitTest: returns nil or pointInside:withEvent: returns NO), iOS 16/17's wrapper takes the touch itself and whatever
+// is below never sees it; newer versions let it through.
 //
-// Only two cases change: a represented view that declined the touch itself, or an invisible non-drawing probe
-// (no subviews, gestures, visible background, custom layer, or drawRect:) with no gesture recognizers on its host.
-// Visible non-interactive represented views keep iOS 16's behavior, which SwiftUI gestures attached to them rely on.
+// Only two cases change: a represented view that overrides hit-testing or declined the touch itself, or an invisible
+// non-interactive subtree (no visible background, custom layer, sublayer drawing, or drawRect:) with no gesture
+// recognizers on its host. Visible passive non-interactive represented views keep iOS 16/17's behavior, which
+// SwiftUI gestures attached to them rely on.
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <string.h>
 
-static BOOL isInvisibleProbe(UIView *view) {
-    if (view.userInteractionEnabled && !view.hidden && view.alpha >= 0.01) return NO;
-    if (view.subviews.count > 0 || view.gestureRecognizers.count > 0) return NO;
-    if (view.backgroundColor && CGColorGetAlpha(view.backgroundColor.CGColor) >= 0.01) return NO;
+static BOOL layerHasVisibleDrawing(CALayer *layer, int depth) {
+    if (!layer || layer.hidden || layer.opacity < 0.01f || depth > 8) return NO;
     static Class baseLayer;
     if (!baseLayer) baseLayer = objc_getClass("CALayer");
-    CALayer *layer = view.layer;
-    if (baseLayer && layer.class != baseLayer) return NO;
-    if (layer.sublayers.count > 0 || layer.contents != nil || layer.borderWidth > 0) return NO;
-    if (layer.backgroundColor && CGColorGetAlpha(layer.backgroundColor) >= 0.01) return NO;
+    if (baseLayer && layer.class != baseLayer) return YES;
+    if (layer.contents != nil || layer.borderWidth > 0 || layer.shadowOpacity >= 0.01f) return YES;
+    if (layer.backgroundColor && CGColorGetAlpha(layer.backgroundColor) >= 0.01) return YES;
+    for (CALayer *sub in layer.sublayers) {
+        if ([sub.delegate isKindOfClass:[UIView class]]) continue;
+        if (layerHasVisibleDrawing(sub, depth + 1)) return YES;
+    }
+    return NO;
+}
+
+static BOOL isInvisibleSubtree(UIView *view, int depth) {
+    if (!view || view.hidden || view.alpha < 0.01) return YES;
+    if (depth > 8) return NO;
+    if (view.backgroundColor && CGColorGetAlpha(view.backgroundColor.CGColor) >= 0.01) return NO;
+    if (layerHasVisibleDrawing(view.layer, 0)) return NO;
     if ([view methodForSelector:@selector(drawRect:)] != [UIView instanceMethodForSelector:@selector(drawRect:)]) return NO;
+    for (UIView *sub in view.subviews) {
+        if (!isInvisibleSubtree(sub, depth + 1)) return NO;
+    }
     return YES;
+}
+
+static BOOL isInvisibleNonInteractiveRoot(UIView *view) {
+    if (view.userInteractionEnabled && !view.hidden && view.alpha >= 0.01) return NO;
+    if (view.gestureRecognizers.count > 0) return NO;
+    return isInvisibleSubtree(view, 0);
+}
+
+static BOOL overridesHitTesting(UIView *view) {
+    static IMP basePointInside;
+    static IMP baseHitTest;
+    if (!basePointInside) {
+        basePointInside = [UIView instanceMethodForSelector:@selector(pointInside:withEvent:)];
+        baseHitTest = [UIView instanceMethodForSelector:@selector(hitTest:withEvent:)];
+    }
+    return [view methodForSelector:@selector(pointInside:withEvent:)] != basePointInside ||
+           [view methodForSelector:@selector(hitTest:withEvent:)] != baseHitTest;
 }
 
 static UIView *EncoreHostHitTest(UIView *self, SEL command, CGPoint point, UIEvent *event) {
@@ -30,18 +60,21 @@ static UIView *EncoreHostHitTest(UIView *self, SEL command, CGPoint point, UIEve
     UIView *hit = ((UIView *(*)(struct objc_super *, SEL, CGPoint, UIEvent *))objc_msgSendSuper)(&parent, command, point, event);
     if (hit != self || !strstr(object_getClassName(self), "PlatformViewHost")) return hit;
     BOOL declined = NO;
-    BOOL allInvisibleProbes = self.subviews.count > 0 && self.gestureRecognizers.count == 0;
+    BOOL allPassThrough = self.subviews.count > 0 && self.gestureRecognizers.count == 0;
     for (UIView *view in self.subviews) {
+        CGPoint local = [self convertPoint:point toView:view];
         if (!view.hidden && view.alpha >= 0.01 && view.userInteractionEnabled) {
-            allInvisibleProbes = NO;
-            if ([view pointInside:[self convertPoint:point toView:view] withEvent:event]) declined = YES;
-        } else if (!isInvisibleProbe(view)) {
-            allInvisibleProbes = NO;
+            allPassThrough = NO;
+            if (CGRectContainsPoint(view.bounds, local) &&
+                ([view pointInside:local withEvent:event] || overridesHitTesting(view))) {
+                declined = YES;
+            }
+        } else if (!overridesHitTesting(view) && !isInvisibleNonInteractiveRoot(view)) {
+            allPassThrough = NO;
         }
     }
     // Claude's CoordinateBridge only tells where things are. It lies over the X of "Voice chat ended" in a window of its own (issue 299, by oryanfang).
-    // Otherwise the view was asked just now and returned nil, or `hit` would not be self.
-    if (!declined && !allInvisibleProbes && !strstr(object_getClassName(self), "CoordinateBridge")) return hit;
+    if (!declined && !allPassThrough && !strstr(object_getClassName(self), "CoordinateBridge")) return hit;
     // SwiftUI then looks for the touched view in its own tree, where the wrapper counts as long as it is interactive.
     // It does so while this event is delivered.
     self.userInteractionEnabled = NO;
