@@ -2,9 +2,11 @@
 // hitTest: returns nil or pointInside:withEvent: returns NO), iOS 16/17's wrapper takes the touch itself and whatever
 // is below never sees it; newer versions let it through.
 //
-// Only two cases change: a represented view that overrides hit-testing or declined the touch itself, or an invisible
-// non-interactive subtree (no visible background, custom layer, sublayer drawing, or drawRect:) with no gesture
-// recognizers on its host. Visible passive non-interactive represented views keep iOS 16/17's behavior, which
+// In addition, iOS 16/17's SwiftUI._UIGraphicsView inherits UIView's hitTest:withEvent:, so a fully transparent Color
+// leaf (e.g. Color.clear or Color.opacity(0)) overlaid above a HostingScrollView intercepts touches and blocks scrolling
+// even though it has no visible pixels, subviews, or UIKit gestures.
+//
+// Visible passive non-interactive represented views (no custom hit-testing override) keep iOS 16/17's behavior, which
 // SwiftUI gestures attached to them rely on.
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -82,9 +84,43 @@ static UIView *EncoreHostHitTest(UIView *self, SEL command, CGPoint point, UIEve
     return nil;
 }
 
+static Class gEncoreGraphicsViewClass;
+
+static UIView *EncoreGraphicsHitTest(UIView *self, SEL command, CGPoint point, UIEvent *event) {
+    struct objc_super parent = {self, class_getSuperclass(gEncoreGraphicsViewClass)};
+    UIView *hit = ((UIView *(*)(struct objc_super *, SEL, CGPoint, UIEvent *))objc_msgSendSuper)(&parent, command, point, event);
+    if (hit != self) return hit;
+    if (self.subviews.count == 0 && self.gestureRecognizers.count == 0) {
+        static Class baseLayer;
+        if (!baseLayer) baseLayer = objc_getClass("CALayer");
+        CALayer *layer = self.layer;
+        if ((!baseLayer || layer.class == baseLayer) && layer.contents == nil &&
+            layer.sublayers.count == 0 && layer.borderWidth == 0 && layer.shadowOpacity < 0.01f) {
+            CGFloat bgA = self.backgroundColor ? CGColorGetAlpha(self.backgroundColor.CGColor) : 0.0;
+            CGFloat lbgA = layer.backgroundColor ? CGColorGetAlpha(layer.backgroundColor) : 0.0;
+            if (bgA < 0.01 && lbgA < 0.01) return nil;
+        }
+    }
+    return hit;
+}
+
+static void installGraphicsHitTest(void) {
+    if (gEncoreGraphicsViewClass) return;
+    Class gfx = objc_getClass("SwiftUI._UIGraphicsView");
+    if (!gfx) return;
+    SEL command = @selector(hitTest:withEvent:);
+    Method inherited = class_getInstanceMethod(gfx, command);
+    if (!inherited) return;
+    gEncoreGraphicsViewClass = gfx;
+    if (!class_addMethod(gfx, command, (IMP)EncoreGraphicsHitTest, method_getTypeEncoding(inherited)))
+        gEncoreGraphicsViewClass = Nil;   // not if it has its own
+}
+
 __attribute__((constructor)) static void EncoreInstallHostHitTest(void) {
     Class host = objc_getClass("_UIConstraintBasedLayoutHostingView");
     SEL command = @selector(hitTest:withEvent:);
     Method inherited = host ? class_getInstanceMethod(host, command) : NULL;
     if (inherited) class_addMethod(host, command, (IMP)EncoreHostHitTest, method_getTypeEncoding(inherited));   // not if it has its own
+    installGraphicsHitTest();
+    dispatch_async(dispatch_get_main_queue(), ^{ installGraphicsHitTest(); });
 }
